@@ -1,209 +1,337 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Storage } from '../core/storage';
+import { RefreshCw } from 'lucide-react';
+import { BrandMark } from '../components/BrandMark';
 import { RuleEngine } from '../core/ruleEngine';
-import { AppState, RefreshRule } from '../types';
-import { Settings, RefreshCw, X, Play, Zap, Plus } from 'lucide-react';
-import { getTranslation } from '../i18n';
-import '../index.css';
+import { DEFAULT_SETTINGS, Storage } from '../core/storage';
+import { resolveDarkTheme } from '../core/theme';
+import { formatIntervalSummary, t, TranslationKey } from '../i18n';
+import { RefreshBatchResult, RefreshRule, TabStatusPayload, ThemeMode, WidgetClickAction, WidgetVisibility } from '../types';
+import widgetStyles from './widget.css?inline';
 
-const FloatingPanel = () => {
-  const [isOpen, setIsOpen] = useState(false);
-  const [state, setState] = useState<AppState | null>(null);
-  const [currentRule, setCurrentRule] = useState<RefreshRule | undefined>();
-  const panelRef = useRef<HTMLDivElement>(null);
+const HOST_ID = 'tab-refresh-widget-host';
 
-  useEffect(() => {
-    const loadState = async () => {
-      const s = await Storage.getState();
-      setState(s);
-      setCurrentRule(RuleEngine.match(window.location.href, s.rules));
-    };
-    loadState();
+function installSpaHistoryListeners(): void {
+  const win = window as Window & { __tabRefreshHistoryHooked?: boolean };
+  if (win.__tabRefreshHistoryHooked) return;
+  win.__tabRefreshHistoryHooked = true;
 
-    const cleanup = Storage.onChange(() => {
-      loadState();
-    });
+  const notify = () => window.dispatchEvent(new Event('tab-refresh:urlchange'));
 
-    return () => {
-      cleanup();
-    };
+  const origPush = history.pushState.bind(history);
+  const origReplace = history.replaceState.bind(history);
+
+  history.pushState = function (...args) {
+    const res = origPush(...args);
+    notify();
+    return res;
+  };
+
+  history.replaceState = function (...args) {
+    const res = origReplace(...args);
+    notify();
+    return res;
+  };
+}
+
+function getActionLabelKey(action: WidgetClickAction): TranslationKey {
+  switch (action) {
+    case 'refresh-rule':
+      return 'widgetActionRefreshRule';
+    case 'refresh-all':
+      return 'widgetActionRefreshAll';
+    case 'toggle-rule':
+      return 'widgetActionToggleRule';
+    case 'open-options':
+      return 'widgetActionOpenOptions';
+    default:
+      return 'widgetActionRefreshCurrent';
+  }
+}
+
+const FloatingButton: React.FC = () => {
+  const [status, setStatus] = useState<TabStatusPayload | null>(null);
+  const [visibility, setVisibility] = useState<WidgetVisibility>(DEFAULT_SETTINGS.widgetVisibility);
+  const [clickAction, setClickAction] = useState<WidgetClickAction>(DEFAULT_SETTINGS.widgetClickAction);
+  const [lang, setLang] = useState<'en' | 'zh'>(DEFAULT_SETTINGS.language);
+  const [theme, setTheme] = useState<ThemeMode>(DEFAULT_SETTINGS.theme);
+  const [isDark, setIsDark] = useState<boolean>(() => resolveDarkTheme(DEFAULT_SETTINGS.theme));
+  const [pausedRuleSnapshot, setPausedRuleSnapshot] = useState<RefreshRule | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const portRef = useRef<chrome.runtime.Port | null>(null);
+  const toggledRuleIdRef = useRef<string | null>(null);
+
+  const syncStatus = useCallback(async () => {
+    try {
+      const [state, res] = await Promise.all([
+        Storage.getState(),
+        chrome.runtime.sendMessage({ action: 'get-tab-status' }) as Promise<{
+          success: boolean;
+          status?: TabStatusPayload;
+        }>,
+      ]);
+
+      setVisibility(state.settings.widgetVisibility);
+      setClickAction(state.settings.widgetClickAction);
+      setLang(state.settings.language);
+      setTheme(state.settings.theme);
+      setIsDark(resolveDarkTheme(state.settings.theme));
+
+      if (res?.success && res.status) {
+        setStatus(res.status);
+        if (res.status.matchedRule) {
+          toggledRuleIdRef.current = null;
+          setPausedRuleSnapshot(null);
+        } else if (toggledRuleIdRef.current) {
+          const pausedRule = state.rules.find((r) => r.id === toggledRuleIdRef.current);
+          if (pausedRule && RuleEngine.matchRule(window.location.href, { ...pausedRule, enabled: true })) {
+            setPausedRuleSnapshot(pausedRule);
+          } else {
+            toggledRuleIdRef.current = null;
+            setPausedRuleSnapshot(null);
+          }
+        }
+      }
+    } catch {
+      // Extension context may be reloading
+    }
   }, []);
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!isOpen || !panelRef.current) return;
-      
-      const path = event.composedPath();
-      if (!path.includes(panelRef.current)) {
-        setIsOpen(false);
+    installSpaHistoryListeners();
+    syncStatus();
+
+    const onUrlChange = () => syncStatus();
+    window.addEventListener('tab-refresh:urlchange', onUrlChange);
+    window.addEventListener('popstate', onUrlChange);
+    window.addEventListener('hashchange', onUrlChange);
+
+    const unsubscribe = Storage.onChange(() => {
+      syncStatus();
+    });
+
+    const mql = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onSystemThemeChange = () => {
+      setIsDark((prev) => (theme === 'system' ? resolveDarkTheme('system') : prev));
+    };
+    mql?.addEventListener('change', onSystemThemeChange);
+
+    return () => {
+      window.removeEventListener('tab-refresh:urlchange', onUrlChange);
+      window.removeEventListener('popstate', onUrlChange);
+      window.removeEventListener('hashchange', onUrlChange);
+      mql?.removeEventListener('change', onSystemThemeChange);
+      unsubscribe();
+    };
+  }, [syncStatus, theme]);
+
+  // Keep MV3 service worker awake only when this tab runs an active sub-30s auto-refresh rule.
+  useEffect(() => {
+    const interval = status?.matchedRule?.interval ?? 0;
+    const needsKeepAlive = Boolean(status?.masterSwitch && status?.matchedRule?.enabled && interval > 0 && interval < 30_000);
+
+    if (!needsKeepAlive) {
+      if (portRef.current) {
+        portRef.current.disconnect();
+        portRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const connect = () => {
+      if (cancelled || portRef.current) return;
+      try {
+        const port = chrome.runtime.connect({ name: 'tab-refresh-keepalive' });
+        portRef.current = port;
+        port.onDisconnect.addListener(() => {
+          portRef.current = null;
+          if (!cancelled) {
+            setTimeout(connect, 1000);
+          }
+        });
+      } catch {
+        // Ignore if runtime unavailable
       }
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isOpen]);
 
-  const handleRefreshRulePages = () => {
-    if (chrome?.runtime && currentRule) {
-      chrome.runtime.sendMessage({ action: 'refresh-rule-pages', ruleId: currentRule.id });
-    } else {
-      alert('Extension context not available. This is a preview.');
-    }
-  };
-
-  const handleRefreshAllPages = () => {
-    if (chrome?.runtime) {
-      chrome.runtime.sendMessage({ action: 'trigger-refresh-all' });
-    } else {
-      alert('Extension context not available. This is a preview.');
-    }
-  };
-
-  const handleAddRule = async () => {
-    if (!state) return;
-    const currentDomain = window.location.hostname;
-    const newRule: RefreshRule = {
-      id: typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Math.random().toString(36).substring(2, 15),
-      domain: currentDomain,
-      isRegex: false,
-      mode: 'reload',
-      enabled: true,
+    connect();
+    return () => {
+      cancelled = true;
+      portRef.current?.disconnect();
+      portRef.current = null;
     };
-    const newRules = [...state.rules, newRule];
-    await Storage.saveRules(newRules);
+  }, [status?.masterSwitch, status?.matchedRule?.id, status?.matchedRule?.enabled, status?.matchedRule?.interval]);
+
+  const effectiveRule = status?.matchedRule ?? pausedRuleSnapshot ?? undefined;
+
+  if (visibility === 'off' || !status) {
+    return null;
+  }
+
+  if (visibility === 'matched' && !effectiveRule) {
+    return null;
+  }
+
+  const isMatchedActive = Boolean(status.masterSwitch && status.matchedRule?.enabled);
+  const dotClass = isMatchedActive
+    ? 'tr-dot tr-dot-active'
+    : effectiveRule
+      ? 'tr-dot tr-dot-paused'
+      : 'tr-dot';
+
+  const showFeedback = (text: string) => {
+    setFeedback(text);
+    setTimeout(() => setFeedback((prev) => (prev === text ? null : prev)), 2500);
   };
 
-  if (!state || !state.settings.masterSwitch) return null;
+  const handlePrimaryClick = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      switch (clickAction) {
+        case 'refresh-current': {
+          const res = (await chrome.runtime.sendMessage({
+            action: 'refresh-current',
+            tabId: status.tabId,
+            url: window.location.href,
+            fallbackReload: true,
+          })) as { success: boolean; error?: string };
+          if (res.success) {
+            showFeedback(t(lang, 'popupActionOk'));
+          } else {
+            showFeedback(res.error || 'Error');
+          }
+          break;
+        }
 
-  const lang = state.settings.language || 'en';
-  const t = (key: Parameters<typeof getTranslation>[1]) => getTranslation(lang, key);
+        case 'refresh-rule': {
+          if (!status.matchedRule) {
+            showFeedback(t(lang, 'widgetUnmatchedShort'));
+            break;
+          }
+          const res = (await chrome.runtime.sendMessage({
+            action: 'refresh-rule-pages',
+            ruleId: status.matchedRule.id,
+          })) as { success: boolean; error?: string } & Partial<RefreshBatchResult>;
+          showFeedback(
+            res.success
+              ? t(lang, 'popupBatchSummary', {
+                  triggered: res.triggered ?? 0,
+                  succeeded: res.succeeded ?? 0,
+                  failed: res.failed ?? 0,
+                })
+              : res.error || t(lang, 'widgetStatusPaused'),
+          );
+          break;
+        }
 
-  const ruleIndex = currentRule ? state.rules.findIndex(r => r.id === currentRule.id) : -1;
-  const ruleName = currentRule?.name || t('defaultRuleName').replace('{0}', String(ruleIndex + 1));
+        case 'refresh-all': {
+          const res = (await chrome.runtime.sendMessage({
+            action: 'trigger-refresh-all',
+          })) as { success: boolean; error?: string } & Partial<RefreshBatchResult>;
+          showFeedback(
+            res.success
+              ? t(lang, 'popupBatchSummary', {
+                  triggered: res.triggered ?? 0,
+                  succeeded: res.succeeded ?? 0,
+                  failed: res.failed ?? 0,
+                })
+              : res.error || t(lang, 'widgetStatusPaused'),
+          );
+          break;
+        }
+
+        case 'toggle-rule': {
+          const target = status.matchedRule ?? pausedRuleSnapshot;
+          if (!target) {
+            showFeedback(t(lang, 'widgetUnmatchedShort'));
+            break;
+          }
+          const state = await Storage.getState();
+          const nextEnabled = !target.enabled;
+          if (!nextEnabled) {
+            toggledRuleIdRef.current = target.id;
+            setPausedRuleSnapshot({ ...target, enabled: false });
+          } else {
+            toggledRuleIdRef.current = null;
+            setPausedRuleSnapshot(null);
+          }
+          const nextRules = state.rules.map((r) => (r.id === target.id ? { ...r, enabled: nextEnabled } : r));
+          await Storage.saveRules(nextRules);
+          await syncStatus();
+          showFeedback(t(lang, nextEnabled ? 'widgetRuleEnabledMsg' : 'widgetRulePausedMsg'));
+          break;
+        }
+
+        case 'open-options': {
+          await chrome.runtime.sendMessage({ action: 'open-options' });
+          break;
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const ruleSummary = effectiveRule
+    ? `${effectiveRule.name?.trim() || effectiveRule.domain} (${effectiveRule.mode} · ${
+        effectiveRule.enabled ? formatIntervalSummary(effectiveRule.interval ?? 0, lang) : t(lang, 'widgetStatusPaused')
+      })`
+    : t(lang, 'widgetUnmatchedShort');
+  const actionLabel = t(lang, getActionLabelKey(clickAction));
+  const tooltipText = `${t(lang, 'appName')} · ${ruleSummary}\n${actionLabel}`;
 
   return (
-    <div 
-      ref={panelRef}
-      className="fixed font-sans"
-      style={{ 
-        bottom: '24px',
-        right: '24px',
-        pointerEvents: 'none',
-        zIndex: 2147483647,
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'flex-end',
-        gap: '16px'
-      }}
-    >
-      {isOpen && (
-        <div 
-          className="bg-white rounded-3xl shadow-[0_8px_30px_rgba(0,0,0,0.12)] border border-slate-200 w-80 overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-200"
-          style={{ transformOrigin: 'bottom right', pointerEvents: 'auto' }}
-        >
-          <div className="px-6 py-4 bg-slate-50 flex justify-between items-center border-b border-slate-100">
-            <h3 className="font-medium text-slate-800 flex items-center gap-2 m-0 text-base">
-              <img src={chrome.runtime ? chrome.runtime.getURL('icon.svg') : '/icon.svg'} alt="Icon" className="w-5 h-5" /> {t('tabRefresh')}
-            </h3>
-            <button 
-              onClick={() => setIsOpen(false)} 
-              className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:bg-slate-200 hover:text-slate-600 transition-colors border-0 bg-transparent cursor-pointer p-0 m-0"
-            >
-              <X size={18} />
-            </button>
+    <div className={`tr-root ${isDark ? 'tr-dark' : ''}`}>
+      <div className="tr-fab-wrap">
+        {feedback && (
+          <div className="tr-toast" role="status" aria-live="polite">
+            {feedback}
           </div>
-          
-          <div className="p-6 flex flex-col gap-5">
-            <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100">
-              <div className="text-sm text-slate-500 mb-2">{t('currentRule')}</div>
-              {currentRule ? (
-                <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
-                  <span className="font-medium text-slate-800 text-sm truncate" title={ruleName}>{ruleName}</span>
-                  <span className="ml-auto px-2.5 py-1 bg-blue-100 text-blue-700 text-xs rounded-full font-medium shrink-0">
-                    {currentRule.mode}
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-slate-300"></span>
-                  <span className="font-medium text-slate-500 text-sm">{t('noRuleMatched')}</span>
-                </div>
-              )}
-            </div>
+        )}
 
-            {!currentRule && (
-              <button
-                onClick={handleAddRule}
-                className="w-full py-3 bg-blue-50 text-blue-700 rounded-xl hover:bg-blue-100 flex items-center justify-center gap-2 font-medium transition-colors border-0 cursor-pointer text-sm"
-              >
-                <Plus size={16} /> {t('addCurrentDomain')}
-              </button>
-            )}
-
-            <div className="flex flex-col gap-3">
-              <button
-                onClick={handleRefreshRulePages}
-                disabled={!currentRule}
-                className="w-full py-3.5 bg-blue-600 text-white rounded-full hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 font-medium transition-all shadow-sm active:scale-95 border-0 cursor-pointer text-sm"
-              >
-                <Play size={18} className={currentRule ? "fill-white" : ""} /> {t('refreshRulePages')}
-              </button>
-              <button
-                onClick={handleRefreshAllPages}
-                className="w-full py-3.5 bg-slate-100 text-slate-700 rounded-full hover:bg-slate-200 flex items-center justify-center gap-2 font-medium transition-all shadow-sm active:scale-95 border-0 cursor-pointer text-sm"
-              >
-                <RefreshCw size={18} /> {t('refreshAllPages')}
-              </button>
-            </div>
-          </div>
+        <div className="tr-fab-slot">
+          <button
+            type="button"
+            className="tr-fab"
+            disabled={busy}
+            onClick={handlePrimaryClick}
+            title={tooltipText}
+            aria-label={tooltipText}
+          >
+            {busy ? <RefreshCw size={18} className="tr-spin" /> : <BrandMark size={20} />}
+          </button>
+          <span className={dotClass} aria-hidden="true" />
         </div>
-      )}
-
-      <button
-        onClick={() => setIsOpen(!isOpen)}
-        className="w-14 h-14 bg-white text-blue-800 rounded-[1.25rem] shadow-[0_4px_12px_rgba(0,0,0,0.15)] hover:shadow-[0_8px_24px_rgba(0,0,0,0.2)] hover:bg-slate-50 transition-all flex items-center justify-center group cursor-pointer border border-slate-200"
-        title={t('tabRefresh')}
-        style={{ padding: 0, margin: 0, outline: 'none', pointerEvents: 'auto' }}
-      >
-        <img src={chrome.runtime ? chrome.runtime.getURL('icon.svg') : '/icon.svg'} alt="Icon" className="w-7 h-7 group-hover:scale-110 transition-transform pointer-events-none" />
-      </button>
+      </div>
     </div>
   );
 };
 
-const init = () => {
-  const container = document.createElement('div');
-  container.id = 'smart-refresh-extension-root';
-  // We don't want the container to cover the whole screen, just be a host for the shadow root
-  container.style.position = 'fixed';
-  container.style.zIndex = '2147483647';
-  container.style.bottom = '0';
-  container.style.right = '0';
-  container.style.width = '0';
-  container.style.height = '0';
-  container.style.overflow = 'visible';
-  container.style.pointerEvents = 'none';
-  document.body.appendChild(container);
+function mountWidget(): void {
+  if (!RuleEngine.isSupportedUrl(window.location.href)) return;
+  if (document.getElementById(HOST_ID)) return;
 
-  const shadowRoot = container.attachShadow({ mode: 'open' });
-  
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = chrome.runtime ? chrome.runtime.getURL('assets/index.css') : '/assets/index.css';
-  shadowRoot.appendChild(link);
+  const host = document.createElement('div');
+  host.id = HOST_ID;
+  (document.body || document.documentElement).appendChild(host);
 
-  const rootElement = document.createElement('div');
-  // The root element inside shadow DOM should also not block clicks
-  rootElement.style.pointerEvents = 'none';
-  shadowRoot.appendChild(rootElement);
+  const shadowRoot = host.attachShadow({ mode: 'open' });
+  const styleEl = document.createElement('style');
+  styleEl.textContent = widgetStyles;
+  shadowRoot.appendChild(styleEl);
 
-  const root = createRoot(rootElement);
-  root.render(<FloatingPanel />);
-};
+  const appContainer = document.createElement('div');
+  shadowRoot.appendChild(appContainer);
+
+  createRoot(appContainer).render(<FloatingButton />);
+}
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', mountWidget, { once: true });
 } else {
-  init();
+  mountWidget();
 }

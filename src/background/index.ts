@@ -1,147 +1,200 @@
-import { Storage } from '../core/storage';
-import { RuleEngine } from '../core/ruleEngine';
-import { RefreshEngine } from '../core/refreshEngine';
 import { Logger } from '../core/logger';
+import { RefreshEngine } from '../core/refreshEngine';
+import { RuleEngine } from '../core/ruleEngine';
+import { createChromeScheduler } from '../core/scheduler';
+import { Storage } from '../core/storage';
+import { TabStatusPayload } from '../types';
 
-// Auto-refresh intervals map
-const intervals = new Map<number, NodeJS.Timeout>();
+const scheduler = createChromeScheduler(() => Storage.getState());
 
-async function setupAutoRefresh() {
-  // Clear existing intervals
-  for (const timer of intervals.values()) {
-    clearInterval(timer);
+Logger.init();
+
+async function buildTabStatus(targetTab?: chrome.tabs.Tab): Promise<TabStatusPayload> {
+  const [state, allTabs, userScriptsAvailable] = await Promise.all([
+    Storage.getState(),
+    chrome.tabs.query({}),
+    RefreshEngine.isUserScriptsAvailable(),
+  ]);
+
+  let activeTab = targetTab;
+  if (!activeTab) {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    activeTab = tab;
   }
-  intervals.clear();
 
-  const state = await Storage.getState();
-  if (!state.settings.masterSwitch) return;
+  const url = activeTab?.url;
+  const hostPattern = url ? RuleEngine.extractHostPattern(url) : '';
+  const matchedRule = url ? RuleEngine.match(url, state.rules) : undefined;
 
-  const tabs = await chrome.tabs.query({});
-  
-  tabs.forEach(tab => {
-    if (!tab.id || !tab.url) return;
-    
+  let ruleMatchedTabCount = 0;
+  let totalMatchedTabCount = 0;
+
+  for (const tab of allTabs) {
+    if (!tab.url) continue;
     const rule = RuleEngine.match(tab.url, state.rules);
-    if (rule && rule.interval && rule.interval > 0) {
-      const timer = setInterval(() => {
-        RefreshEngine.execute(tab.id!, tab.url!, rule);
-      }, rule.interval);
-      intervals.set(tab.id, timer);
+    if (rule) {
+      totalMatchedTabCount++;
+      if (matchedRule && rule.id === matchedRule.id) {
+        ruleMatchedTabCount++;
+      }
     }
-  });
+  }
+
+  return {
+    tabId: activeTab?.id,
+    url,
+    hostPattern,
+    masterSwitch: state.settings.masterSwitch,
+    matchedRule,
+    ruleMatchedTabCount,
+    totalMatchedTabCount,
+    userScriptsAvailable,
+  };
 }
 
-// Listen for tab updates to re-evaluate auto-refresh
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete') {
-    setupAutoRefresh();
+chrome.runtime.onInstalled.addListener(() => {
+  scheduler.syncAll();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  scheduler.syncAll();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url || changeInfo.status === 'complete') {
+    scheduler.syncTab(tabId);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (intervals.has(tabId)) {
-    clearInterval(intervals.get(tabId));
-    intervals.delete(tabId);
-  }
+  scheduler.cancelTab(tabId);
 });
 
-// Listen for settings changes
-Storage.onChange((changes, area) => {
+if (chrome.alarms) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    scheduler.handleAlarm(alarm.name);
+  });
+}
+
+Storage.onChange((_changes, area) => {
   if (area === 'sync') {
-    setupAutoRefresh();
+    scheduler.syncAll();
   }
 });
 
-// Handle commands (shortcuts)
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === 'tab-refresh-keepalive') {
+    port.onDisconnect.addListener(() => {
+      // Keep-alive port closed when tab unloads; watchdog alarm re-syncs if needed.
+    });
+  }
+});
+
 chrome.commands.onCommand.addListener(async (command) => {
-  if (command === 'refresh-all') {
-    const state = await Storage.getState();
-    if (!state.settings.masterSwitch) return;
-
-    const tabs = await chrome.tabs.query({});
-    let concurrentCount = 0;
-    const maxConcurrent = state.settings.maxConcurrentRefreshes;
-
-    for (const tab of tabs) {
-      if (!tab.id || !tab.url) continue;
-      const rule = RuleEngine.match(tab.url, state.rules);
-      if (rule) {
-        // Concurrency control
-        while (concurrentCount >= maxConcurrent) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-        
-        concurrentCount++;
-        RefreshEngine.execute(tab.id, tab.url, rule).finally(() => {
-          concurrentCount--;
-        });
-      }
-    }
-  }
+  if (command !== 'refresh-all') return;
+  const state = await Storage.getState();
+  if (!state.settings.masterSwitch) return;
+  const tabs = await chrome.tabs.query({});
+  await RefreshEngine.refreshTabs(tabs, state.rules, state.settings.maxConcurrentRefreshes);
 });
 
-// Handle messages from content script or popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === 'refresh-current') {
-    if (sender.tab?.id && sender.tab?.url) {
-      Storage.getState().then(state => {
-        const rule = RuleEngine.match(sender.tab!.url!, state.rules);
-        if (rule) {
-          RefreshEngine.execute(sender.tab!.id!, sender.tab!.url!, rule);
-          sendResponse({ success: true });
-        } else {
-          sendResponse({ success: false, error: 'No rule matched' });
+  const handleAsync = async () => {
+    switch (message?.action) {
+      case 'get-tab-status': {
+        const status = await buildTabStatus(sender.tab);
+        return { success: true, status };
+      }
+
+      case 'refresh-current': {
+        const tabId = typeof message.tabId === 'number' ? message.tabId : sender.tab?.id;
+        let url = typeof message.url === 'string' ? message.url : sender.tab?.url;
+
+        if (!tabId) {
+          return { success: false, error: 'Missing tab id' };
         }
-      });
-      return true; // Keep message channel open for async response
+
+        const state = await Storage.getState();
+        if (!url) {
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          url = tab?.url;
+        }
+        if (!url) {
+          return { success: false, error: 'Missing tab URL' };
+        }
+
+        const rule = RuleEngine.match(url, state.rules);
+        if (!rule) {
+          if (message.fallbackReload) {
+            await chrome.tabs.reload(tabId, { bypassCache: false });
+            return { success: true };
+          }
+          return { success: false, error: 'No rule matched' };
+        }
+
+        const ok = await RefreshEngine.execute(tabId, url, rule);
+        return { success: ok, error: ok ? undefined : 'Refresh failed; check Debug Logs' };
+      }
+
+      case 'refresh-rule-pages': {
+        const state = await Storage.getState();
+        if (!state.settings.masterSwitch) {
+          return { success: false, error: 'Master switch disabled', triggered: 0, succeeded: 0, failed: 0 };
+        }
+        const tabs = await chrome.tabs.query({});
+        const result = await RefreshEngine.refreshTabs(
+          tabs,
+          state.rules,
+          state.settings.maxConcurrentRefreshes,
+          (rule) => rule.id === message.ruleId,
+        );
+        return { success: true, ...result };
+      }
+
+      case 'trigger-refresh-all': {
+        const state = await Storage.getState();
+        if (!state.settings.masterSwitch) {
+          return { success: false, error: 'Master switch disabled', triggered: 0, succeeded: 0, failed: 0 };
+        }
+        const tabs = await chrome.tabs.query({});
+        const result = await RefreshEngine.refreshTabs(
+          tabs,
+          state.rules,
+          state.settings.maxConcurrentRefreshes,
+        );
+        return { success: true, ...result };
+      }
+
+      case 'open-extension-details': {
+        await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+        return { success: true };
+      }
+
+      case 'open-options': {
+        await chrome.runtime.openOptionsPage();
+        return { success: true };
+      }
+
+      case 'open-shortcuts': {
+        await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+        return { success: true };
+      }
+
+      case 'keepalive-ping': {
+        return { success: true };
+      }
+
+      default:
+        return { success: false, error: 'Unknown action' };
     }
-  } else if (message.action === 'refresh-rule-pages') {
-    Storage.getState().then(state => {
-      if (!state.settings.masterSwitch) return;
-      chrome.tabs.query({}).then(async tabs => {
-        let concurrentCount = 0;
-        const maxConcurrent = state.settings.maxConcurrentRefreshes;
+  };
 
-        for (const tab of tabs) {
-          if (!tab.id || !tab.url) continue;
-          const rule = RuleEngine.match(tab.url, state.rules);
-          if (rule && rule.id === message.ruleId) {
-            while (concurrentCount >= maxConcurrent) {
-              await new Promise(resolve => setTimeout(resolve, 100));
-            }
-            concurrentCount++;
-            RefreshEngine.execute(tab.id, tab.url, rule).finally(() => {
-              concurrentCount--;
-            });
-          }
-        }
-      });
-    });
-  } else if (message.action === 'trigger-refresh-all') {
-    Storage.getState().then(state => {
-      if (!state.settings.masterSwitch) return;
-      chrome.tabs.query({}).then(async tabs => {
-        let concurrentCount = 0;
-        const maxConcurrent = state.settings.maxConcurrentRefreshes;
+  handleAsync()
+    .then(sendResponse)
+    .catch((err) => sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) }));
 
-        for (const tab of tabs) {
-          if (!tab.id || !tab.url) continue;
-          const rule = RuleEngine.match(tab.url, state.rules);
-          if (rule) {
-            while (concurrentCount >= maxConcurrent) {
-              await new Promise(resolve => setTimeout(resolve, 100));
-            }
-            concurrentCount++;
-            RefreshEngine.execute(tab.id, tab.url, rule).finally(() => {
-              concurrentCount--;
-            });
-          }
-        }
-      });
-    });
-  }
+  return true;
 });
 
-// Init
-setupAutoRefresh();
+scheduler.syncAll();
 Logger.log('Background service worker initialized');

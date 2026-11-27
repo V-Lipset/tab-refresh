@@ -6,7 +6,7 @@
 
 <h1 align="center">Tab Refresh</h1>
 
-A smart multi-tab auto-refresh Chrome extension — rule matching, multiple refresh modes, and automatic scheduled refreshing.
+A smart multi-tab auto-refresh Chromium extension — flexible URL matching, four refresh strategies, CSP-capable script execution, and synchronized MV3 scheduling.
 
 [Installation](#installation) / [Features](#features) / [Usage](#usage) / [Development](#development)
 
@@ -14,27 +14,25 @@ A smart multi-tab auto-refresh Chrome extension — rule matching, multiple refr
 
 ## Features
 
-- **Rule matching**: supports exact domain, subdomain wildcard, and regular expression patterns
+- **Flexible rule matching**: supports exact hosts (`example.com`), explicit ports (`localhost:3000`), strict subdomain wildcards (`*.dev.com`), optional `/path` prefixes or globs, `http(s)://` protocol scoping, and live-validated regular expressions. Rules are evaluated top-to-bottom.
 - **Four refresh modes**:
-  - `Normal Reload` — standard page refresh
-  - `Hard Reload` — force refresh (bypass cache)
-  - `DOM Refresh` — partial refresh; clones and replaces a specific DOM node identified by a CSS selector
-  - `Custom Script` — executes custom JavaScript code
-- **Automatic scheduled refresh**: automatically refreshes matched tabs at millisecond-level intervals
-- **Three trigger methods**:
-  - Floating widget on the page (content script injected into the bottom-right corner of every page)
-  - Toolbar popup (one-click refresh all matched tabs)
-  - Keyboard shortcut `Alt+R` to refresh all
-- **Concurrency control**: limits the number of tabs refreshed simultaneously to prevent browser lag
-- **Data management**: export/import rules and settings (JSON format)
-- **Debug log**: records refresh time, URL, mode, and status for easy troubleshooting
-- **Internationalization**: English and Simplified Chinese
+  - `Normal Reload` (`reload`) — standard tab reload preserving cache
+  - `Hard Reload` (`hard`) — bypasses HTTP cache
+  - `DOM Swap` (`dom`) — fetches `location.href` in the background, verifies 2xx same-path integrity, and swaps `innerHTML` for all selector matches
+  - `Custom Script` (`script`) — executes JavaScript via `chrome.userScripts` (`MAIN` or `USER_SCRIPT` isolated world) to bypass strict page CSP, with fallback diagnostics when user scripts are disabled
+- **Hybrid MV3 scheduler**: per-tab incremental scheduling using `chrome.alarms` (`>= 30s`) and keep-alive-assisted timers (`< 30s`), skipping tabs still `loading` and waking `discarded` tabs cleanly.
+- **Three synchronized surfaces**:
+  - **Toolbar Popup** (`340px`): master switch, active-tab rule match & toggles, one-click `host:port` rule creation, current/rule/all-tab refresh triggers with counts
+  - **Options Console**: sortable rules with inline accordion editing, `ms`/`s`/`min` unit switcher & presets, live open-tab match tester, `system`/`light`/`dark` themes, JSON import/export with schema normalization, and live filterable logs
+  - **Floating Page Button**: compact `44×44px` Shadow DOM squircle button (`px`-isolated, outer status dot, configurable click action: refresh current / rule / all, pause/resume rule, or open options)
+- **Keyboard shortcut**: `Alt+R` to trigger all matched tabs with bounded worker-pool concurrency (`1–20`).
+- **Internationalization**: Simplified Chinese (`zh`) and English (`en`).
 
 ## Installation
 
 ### Option 1: Download from Releases
 
-1. Go to the [Releases](https://github.com/your-username/tab-refresh/releases) page and download the latest `tab-refresh.zip`
+1. Go to the [Releases](https://github.com/V-Lipset/tab-refresh/releases) page and download the latest `tab-refresh.zip`
 2. Unzip it, open Chrome and navigate to `chrome://extensions/`
 3. Enable **“Developer mode”** in the top right corner
 4. Click **“Load unpacked”** and select the extracted `dist` folder
@@ -42,7 +40,7 @@ A smart multi-tab auto-refresh Chrome extension — rule matching, multiple refr
 ### Option 2: Build from Source
 
 ```bash
-git clone https://github.com/your-username/tab-refresh.git
+git clone https://github.com/V-Lipset/tab-refresh.git
 cd tab-refresh
 npm install
 npm run build
@@ -54,89 +52,59 @@ The build output is in the `dist/` folder. Follow steps 2–4 from Option 1 to l
 
 ### Rule Configuration
 
-1. Click the toolbar icon → **“Open Settings”** (or right-click the icon → **“Options”**)
-2. Add rules under the **“Rule Management”** tab:
+1. Click the toolbar icon → **Settings gear / Options** (or right-click the icon → **“Options”**)
+2. Add or reorder rules under **Rules** (changes auto-save after validation):
 
 | Setting | Description |
 |---------|-------------|
-| Rule Name | Optional, for identification |
-| Domain / Match Pattern | e.g. `localhost:3000`, `*.dev.com`, or a regex pattern when regex mode is enabled |
-| Refresh Mode | normal / hard / dom / script |
-| CSS Selector | Required for DOM refresh mode, e.g. `#app` or `.container` |
-| Custom Script | Required for custom script mode |
-| Auto-Refresh Interval | In milliseconds, `0` disables auto-refresh |
-| Delay | Milliseconds to wait before refreshing |
+| Rule Name | Optional label for identification |
+| URL Match Pattern | e.g. `localhost:3000`, `*.dev.local`, `example.com/admin/*`, or regex when enabled |
+| Refresh Strategy | `reload` / `hard` / `dom` / `script` |
+| CSS Selector | Required for `dom` Fetch-and-Swap mode, e.g. `#app` or `.feed-list` |
+| JavaScript Snippet & World | Required for `script` mode (`MAIN` or `ISOLATED`) |
+| Auto-Refresh Interval | Supports `ms` / `s` / `min` units with presets; `0` = Manual only |
+| Pre-Refresh Delay | Optional delay before execution starts |
+| Advanced Lifecycle Hooks | Optional `beforeScript` and `afterScript` |
 
-3. Click **“Save Changes”**
-
-### Global Settings
+### Preferences
 
 | Setting | Description |
 |---------|-------------|
-| Master Switch | One-click enable/disable all rules |
-| Max Concurrent Refreshes | Default 5, prevents too many tabs from refreshing at once |
-| Debug Mode | Output detailed logs in the console when enabled |
-| Interface Language | English / 中文（简体） |
-| Data Management | Export/import rules and settings as a JSON backup |
-
-### Floating Widget
-
-A floating widget appears in the bottom-right corner of every page after the extension is loaded:
-
-- Click the widget to expand the panel and see rules that match the current page
-- **“Current Rule Pages”** — refreshes only tabs that match the same rule as the current page
-- **“All Rule Pages”** — refreshes all tabs that match any rule
-- When no rule matches, it shows **“Add Rule for Current Domain”**, allowing one-click rule creation
+| Master Switch | Enable/pause all scheduled and batch rule refreshes |
+| Max Concurrent Refreshes | Bounded worker-pool limit (`1–20`, default `5`) |
+| Verbose Console Logging | Print detailed scheduler/engine logs in the service worker console |
+| Floating Page Button Visibility | `Matched rule pages only` (default) / `All web pages` / `Off` |
+| Floating Button Click Action | Refresh current page / rule pages / all matched pages, toggle rule, or open Options |
+| Theme & Language | `System` / `Light` / `Dark`, Simplified Chinese / English |
+| Backup & Restore | Export or import JSON backups with automatic schema validation |
 
 ### Shortcuts
 
-The default shortcut `Alt+R` triggers a refresh of all matched tabs. You can customize it at `chrome://extensions/shortcuts`.
+Default shortcut `Alt+R` triggers a bounded batch refresh across all matched tabs. Customize it at `chrome://extensions/shortcuts`.
 
-## Refresh Modes in Detail
-
-### Normal Reload
-Equivalent to pressing `F5`; uses browser cache.
-
-### Hard Reload
-Equivalent to `Ctrl+F5`; bypasses the cache and re-requests all resources.
-
-### DOM Refresh
-Uses a CSS selector to locate a DOM element on the page, clones it, and swaps it in place of the original node. Useful for refreshing only a specific section of a page (e.g. a chart or data panel) without a full page reload.
-
-### Custom Script
-Injects and executes custom JavaScript, enabling flexible page interactions, for example:
-```js
-document.querySelector("#refresh-btn").click();
-```
+> **CSP Note**: To run `Custom Script` or lifecycle hooks on websites with strict Content Security Policy, enable **Allow user scripts** on the extension details page (`chrome://extensions/?id=<extension-id>`).
 
 ## Technical Architecture
 
 ```
 tab-refresh/
-├── src/
-│   ├── background/index.ts    # Service Worker — core background logic
-│   ├── content/index.tsx      # Content Script — floating widget (Shadow DOM isolation)
-│   ├── popup/index.tsx        # Toolbar popup
-│   ├── options/index.tsx      # Settings page
-│   ├── core/
-│   │   ├── storage.ts         # Chrome Storage API wrapper
-│   │   ├── ruleEngine.ts      # URL rule matching engine
-│   │   ├── refreshEngine.ts   # Refresh execution engine
-│   │   └── logger.ts          # Debug logger
-│   ├── i18n/index.ts          # Internationalization
-│   └── types/index.ts         # TypeScript type definitions
+├── .github/workflows/       # CI checks and Release zip packaging
 ├── public/
-│   ├── manifest.json          # Chrome Extension Manifest V3
-│   └── content-wrapper.js     # Content script dynamic loader
-└── vite.config.ts             # Vite multi-entry build config
+│   ├── icon.svg             # Vector mark matching extension PNG icons
+│   └── manifest.json        # Chrome Extension Manifest V3 (alarms, userScripts)
+├── src/
+│   ├── background/index.ts  # Service Worker orchestrating scheduler & messaging
+│   ├── components/          # Shared BrandMark, ToggleSwitch, DurationInput
+│   ├── content/             # 44x44 Shadow DOM Floating Button + px-isolated CSS
+│   ├── core/                # ruleEngine, refreshEngine, scheduler, storage, theme, logger
+│   ├── i18n/index.ts        # English & Simplified Chinese dictionary + formatters
+│   ├── options/             # RulesView, SettingsView, LogsView, Options shell
+│   ├── popup/index.tsx      # 340px toolbar command popup
+│   └── types/index.ts       # Strict shared TypeScript interfaces
+├── tests/                   # Vitest unit suites (ruleEngine, storage, scheduler, refreshEngine)
+├── vite.config.ts           # Main extension build (popup, options, background)
+└── vite.content.config.ts   # Self-contained IIFE content script build
 ```
-
-- **React 19 + TypeScript**: UI components
-- **Tailwind CSS 4**: styling
-- **Vite 6**: multi-entry build (Background / Content / Popup / Options)
-- **Chrome Manifest V3**: Service Worker + Content Scripts + Commands API
-- **Shadow DOM**: complete style isolation for content scripts
-- **chrome.storage.sync**: cross-device sync for rules and settings; **chrome.storage.local**: local storage for debug logs
 
 ## Development
 
@@ -144,16 +112,16 @@ tab-refresh/
 # Install dependencies
 npm install
 
-# Start the dev server (port 3000, listens on all network interfaces)
-npm run dev
-
 # Type-check
 npm run lint
 
-# Build for production
+# Run unit tests
+npm run test
+
+# Build production extension bundle (dist/)
 npm run build
 
-# Preview the production build
+# Preview options/popup locally
 npm run preview
 ```
 
